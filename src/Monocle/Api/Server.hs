@@ -952,7 +952,9 @@ metricGet auth request = checkAuth auth response
     runMetric :: (TrendPB a, TopPB a, NumPB a) => Q.Metric (MonoQuery : Error ElasticError : es) a -> Eff es MetricPB.GetResponse
     runMetric m = case getRequestOptions of
       Just (MetricPB.GetRequestOptionsTrend (MetricPB.Trend interval)) ->
-        toTrendResult <$> runM (Q.runMetricTrend m $ fromPBTrendInterval $ from interval)
+        case Q.trendInterval (Q.queryBounds query) (fromPBTrendInterval $ from interval) of
+          Left err -> handleError $ from err
+          Right trendInterval -> toTrendResult <$> runM (Q.runMetricTrend m $ Just trendInterval)
       Just (MetricPB.GetRequestOptionsTop (MetricPB.Top limit)) -> toTopResultOrFail <$> runM (Q.runMetricTop m limit)
       _ -> toNumResult <$> runM (Q.runMetric m)
     fromPBTrendInterval :: String -> Maybe Q.TimeRange

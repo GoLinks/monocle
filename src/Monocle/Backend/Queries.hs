@@ -1191,11 +1191,47 @@ rangeFlavorToDesc = \case
 queryFlavorToDesc :: QueryFlavor -> Text
 queryFlavorToDesc qf = [i|#{authorFlavorToDesc $ qfAuthor qf} #{rangeFlavorToDesc $ qfRange qf}|]
 
+-- | The maximum number of buckets a trend may produce. Each bucket costs one
+-- search for sliced metrics, and one (possibly empty) histogram bucket for
+-- count metrics, so this bounds the backend work of a single trend request.
+maxTrendBuckets :: Integer
+maxTrendBuckets = 100
+
+-- | An upper estimate of the number of buckets needed to cover the range with the interval.
+trendBucketCount :: (UTCTime, UTCTime) -> Q.TimeRange -> Integer
+trendBucketCount (minDate, maxDate) interval =
+  floor (max 0 (elapsedSeconds minDate maxDate) / step) + 2
+ where
+  day = 24 * 3600
+  step :: Pico
+  step = case interval of
+    Q.Hour -> 3600
+    Q.Day -> day
+    Q.Week -> 7 * day
+    Q.Month -> 28 * day
+    Q.Year -> 365 * day
+
+-- | Pick the trend interval for the query range: the requested one, or one derived
+-- from the range when none is given. An interval that would exceed 'maxTrendBuckets'
+-- is refused.
+trendInterval :: (UTCTime, UTCTime) -> Maybe Q.TimeRange -> Either Text Q.TimeRange
+trendInterval bounds@(minDate, maxDate) intervalM
+  | trendBucketCount bounds interval > maxTrendBuckets =
+      Left
+        $ "The trend interval "
+        <> from interval
+        <> " is too small for the query range, it would produce more than "
+        <> show maxTrendBuckets
+        <> " buckets"
+  | otherwise = Right interval
+ where
+  autoInterval = from @Pico @Q.TimeRange $ elapsedSeconds minDate maxDate
+  interval = fromMaybe autoInterval intervalM
+
 queryToHistoBounds :: QEffects es => Maybe Q.TimeRange -> Eff es (UTCTime, UTCTime, Q.TimeRange)
 queryToHistoBounds intervalM = do
-  (minDate, maxDate) <- getQueryBound
-  let autoInterval = from @Pico @Q.TimeRange $ elapsedSeconds minDate maxDate
-      interval = fromMaybe autoInterval intervalM
+  bounds@(minDate, maxDate) <- getQueryBound
+  interval <- either error pure $ trendInterval bounds intervalM
   pure (minDate, maxDate, interval)
 
 monoHisto :: forall es a. QEffects es => Maybe Q.TimeRange -> Eff es a -> Eff es (V.Vector (Histo a))
