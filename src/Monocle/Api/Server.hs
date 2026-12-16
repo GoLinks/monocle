@@ -19,6 +19,7 @@ import Monocle.Api.Jwt (
   OIDCState (OIDCState),
   decodeOIDCState,
   mkSessionStore,
+  validRedirectUri,
  )
 import Monocle.Backend.Documents (
   EChange (..),
@@ -48,6 +49,7 @@ import Servant (
   ServerError (errBody, errHeaders, errReasonPhrase),
   addHeader,
   err302,
+  err400,
   err403,
  )
 import Servant.Auth.Server (
@@ -995,6 +997,7 @@ handleLogin :: ApiEffects es => Maybe Text -> Eff es NoContent
 handleLogin uriM = do
   aOIDC <- asks aOIDC
   case oidcEnv aOIDC of
+    Just _ | maybe False (not . validRedirectUri) uriM -> E.throwError $ appToErr err400 "redirectUri is too long"
     Just oidcenv -> do
       incCounter monocleAuthProviderRedirectCounter
       loc <- liftIO (genOIDCURL oidcenv)
@@ -1090,7 +1093,7 @@ handleLoggedIn cookieSettings err codeM stateM = do
           forbidden "Unable to generate user cookie"
  where
   redirectURI oauthState = case decodeOIDCState $ encodeUtf8 oauthState of
-    Just (OIDCState _ (Just uri)) -> uri
+    Just (OIDCState _ (Just uri) _) -> uri
     _ -> "/"
 
   -- Get the Token's claim that identify an unique user

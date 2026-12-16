@@ -9,6 +9,7 @@ module Monocle.Api.Jwt (
   mkSessionStore,
   OIDCState (OIDCState),
   decodeOIDCState,
+  validRedirectUri,
 ) where
 
 import Control.Monad.Random (genByteString)
@@ -21,6 +22,8 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Lazy qualified as BSL
 import Data.Map.Strict qualified as HM
+import Data.Text qualified as T
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Monocle.Config (OIDCProviderConfig (..))
 import Monocle.Config qualified as Config
 import Monocle.Prelude hiding (Error)
@@ -98,8 +101,23 @@ initOIDCEnv providerConfig@OIDCProviderConfig {..} = do
 data OIDCState = OIDCState
   { randomT :: Text
   , uri :: Maybe Text
+  , -- Epoch value at which the login attempt started
+    issuedAt :: Maybe Int
   }
   deriving (Generic, Show)
+
+-- | Login attempts not completed by the provider callback within this
+-- number of seconds are refused and discarded.
+loginStateTTL :: Int
+loginStateTTL = 600
+
+-- | Maximum number of outstanding login attempts kept in memory.
+maxLoginStates :: Int
+maxLoginStates = 1024
+
+-- | Maximum length of the redirect URI carried through the login flow.
+maxRedirectUriLength :: Int
+maxRedirectUriLength = 2048
 
 instance FromJSON OIDCState
 
@@ -114,7 +132,8 @@ mkSessionStore :: OIDCEnv -> Maybe O.State -> Maybe Text -> O.SessionStore IO
 mkSessionStore OIDCEnv {sessionStoreStorage} stateM uriM = do
   let sessionStoreGenerate = do
         rb <- liftIO genRandomB64
-        let s = OIDCState (decodeUtf8 rb) uriM
+        now <- getEpoch
+        let s = OIDCState (decodeUtf8 rb) (uriM >>= \uri' -> if validRedirectUri uri' then Just uri' else Nothing) (Just now)
         pure (B64.extractBase64 . B64.encodeBase64' $ BSL.toStrict $ encode s)
       sessionStoreSave = storeSave
       sessionStoreGet = storeGet
@@ -124,12 +143,41 @@ mkSessionStore OIDCEnv {sessionStoreStorage} stateM uriM = do
    in O.SessionStore {..}
  where
   storeSave :: O.State -> O.Nonce -> IO ()
-  storeSave state' nonce = modifyMVar_ sessionStoreStorage $ \store -> pure $ HM.insert state' nonce store
+  storeSave state' nonce = do
+    now <- getEpoch
+    modifyMVar_ sessionStoreStorage $ \store ->
+      pure $ HM.insert state' nonce (makeRoom now store)
   storeGet :: O.State -> IO (Maybe O.Nonce)
   storeGet state' = do
+    now <- getEpoch
     store <- readMVar sessionStoreStorage
-    let nonce = HM.lookup state' store
-    pure nonce
+    pure $ if isLiveState now state' then HM.lookup state' store else Nothing
+
+-- | Ensure the store has room for one more login attempt. Expired attempts
+-- are dropped first, then the oldest quarter of the store when it is still full.
+makeRoom :: Int -> HM.Map O.State O.Nonce -> HM.Map O.State O.Nonce
+makeRoom now store
+  | HM.size store < maxLoginStates = store
+  | HM.size live < maxLoginStates = live
+  | otherwise = foldl' (flip HM.delete) live oldest
+ where
+  live = HM.filterWithKey (\state' _ -> isLiveState now state') store
+  oldest = map fst . take (maxLoginStates `div` 4) . sortOn snd $ map withIssuedAt (HM.keys live)
+  withIssuedAt state' = (state', fromMaybe 0 (stateIssuedAt state'))
+
+stateIssuedAt :: O.State -> Maybe Int
+stateIssuedAt state' = decodeOIDCState state' >>= issuedAt
+
+isLiveState :: Int -> O.State -> Bool
+isLiveState now state' = case stateIssuedAt state' of
+  Just ts -> ts <= now && now - ts <= loginStateTTL
+  Nothing -> False
+
+validRedirectUri :: Text -> Bool
+validRedirectUri uri' = T.length uri' <= maxRedirectUriLength
+
+getEpoch :: IO Int
+getEpoch = truncate <$> getPOSIXTime
 
 -- | Generate a random fixed size string of 42 char base64 encoded
 genRandomB64 :: IO ByteString
