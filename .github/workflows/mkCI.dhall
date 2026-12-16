@@ -3,8 +3,20 @@ let GithubActions =
       https://raw.githubusercontent.com/regadas/github-actions-dhall/afa8b8dad361f795ddd24e6d5c54b23e57bca623/package.dhall
         sha256:98ee16e6add21cc8ea7804cce55793b8793b14479f248d8f0bda0209d3600e18
 
+-- Third-party actions are pinned to a full commit SHA (tag noted alongside)
+-- so that whoever controls a tag or branch cannot change what runs here.
+let read-only =
+      Some
+        [ { mapKey = GithubActions.types.Permission.contents
+          , mapValue = GithubActions.types.PermissionAccess.read
+          }
+        ]
+
 let checkout-step =
-      GithubActions.Step::{ uses = Some "actions/checkout@v2.4.0" }
+      -- v2.4.0
+      GithubActions.Step::{
+      , uses = Some "actions/checkout@ec3a7ce113134d7a93b817d10a8272cb61118579"
+      }
 
 let el-sysctl-step =
       GithubActions.Step::{
@@ -22,12 +34,14 @@ let boot =
       \(name : Text) ->
         [ checkout-step
         , GithubActions.Step::{
-          , uses = Some "cachix/install-nix-action@v20"
+          -- v20
+          , uses = Some "cachix/install-nix-action@29bd9290ef037a3ecbdafe83cbd2185e9dd0fa0a"
           , `with` = Some
               (toMap { nix_path = "nixpkgs=channel:nixos-unstable" })
           }
         , GithubActions.Step::{
-          , uses = Some "cachix/cachix-action@v12"
+          -- v12
+          , uses = Some "cachix/cachix-action@6a9a34cdd93d0ae4b4b59fd678660efb08109f2f"
           , `with` = Some
               (toMap { name, authToken = "\${{ secrets.CACHIX_AUTH_TOKEN }}" })
           }
@@ -38,7 +52,8 @@ in  { GithubActions
       [ el-sysctl-step
       , GithubActions.Step::{
         , name = Some "Runs Elasticsearch"
-        , uses = Some "elastic/elastic-github-actions/elasticsearch@master"
+        -- master as of 2026-12-16
+        , uses = Some "elastic/elastic-github-actions/elasticsearch@98431b45a60cbb6ace481778827bc8e11f12fd65"
         , `with` = Some (toMap { stack-version = "7.17.26" })
         }
       , GithubActions.Step::{
@@ -133,6 +148,7 @@ in  { GithubActions
               { api-tests = GithubActions.Job::{
                 , name = Some "api-tests"
                 , runs-on = GithubActions.RunsOn.Type.ubuntu-latest
+                , permissions = read-only
                 , steps = boot cache-name # steps
                 }
               }
@@ -150,6 +166,7 @@ in  { GithubActions
                 , name = Some "publish-tag-nix-build"
                 , `if` = Some "github.repository_owner == 'change-metrics'"
                 , runs-on = GithubActions.RunsOn.Type.ubuntu-latest
+                , permissions = read-only
                 , steps = boot cache-name # steps
                 }
               }
@@ -159,7 +176,8 @@ in  { GithubActions
           let init =
                 [ checkout-step
                 , GithubActions.Step::{
-                  , uses = Some "actions/setup-node@v4"
+                  -- v4
+                  , uses = Some "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020"
                   , `with` = Some (toMap { node-version = "22" })
                   }
                 ]
@@ -173,6 +191,7 @@ in  { GithubActions
                   { web-tests = GithubActions.Job::{
                     , name = Some "web-tests"
                     , runs-on = GithubActions.RunsOn.Type.ubuntu-latest
+                    , permissions = read-only
                     , steps = init # steps
                     }
                   }
@@ -188,6 +207,7 @@ in  { GithubActions
               { compose = GithubActions.Job::{
                 , name = Some "compose-tests"
                 , runs-on = GithubActions.RunsOn.Type.ubuntu-latest
+                , permissions = read-only
                 , steps = boot "change-metrics" # [ el-sysctl-step ] # steps
                 }
               }
@@ -204,6 +224,7 @@ in  { GithubActions
                 , name = Some "publish-master-container"
                 , `if` = Some "github.repository_owner == 'change-metrics'"
                 , runs-on = GithubActions.RunsOn.Type.ubuntu-latest
+                , permissions = read-only
                 , steps = boot "change-metrics" # [ el-sysctl-step ] # steps
                 }
               }
@@ -220,6 +241,7 @@ in  { GithubActions
                 , name = Some "publish-tag-container"
                 , `if` = Some "github.repository_owner == 'change-metrics'"
                 , runs-on = GithubActions.RunsOn.Type.ubuntu-latest
+                , permissions = read-only
                 , steps = boot "change-metrics" # [ el-sysctl-step ] # steps
                 }
               }
@@ -233,6 +255,7 @@ in  { GithubActions
           { compose = GithubActions.Job::{
             , name = Some "ubi-container-build-test"
             , runs-on = GithubActions.RunsOn.Type.ubuntu-latest
+            , permissions = read-only
             , steps =
               [ checkout-step
               , GithubActions.Step::{

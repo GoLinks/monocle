@@ -68,7 +68,8 @@ in  { Nix =
           (   mk.validate-compose-steps
             # [ mk.GithubActions.Step::{
                 , name = Some "Discover GIT tag"
-                , uses = Some "olegtarasov/get-tag@v2.1"
+                -- v2.1
+                , uses = Some "olegtarasov/get-tag@53af8e1e538a0ffab949cdde3e332d8e58e8630f"
                 , id = Some "tagName"
                 }
               , mk.GithubActions.Step::{
