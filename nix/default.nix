@@ -288,9 +288,9 @@ in rec {
     text = ''
       [security]
       admin_user = admin
-      admin_password = monocle
 
       [server]
+      http_addr = 127.0.0.1
       http_port = ${toString grafana-port}
 
       [dashboards]
@@ -331,9 +331,16 @@ in rec {
     ${headers}
 
     # config from env
-    ADMIN_PASSWORD=''${GRAFANA_PASS:-monocle}
+    if test -z "$GRAFANA_PASS"; then
+        echo "GRAFANA_PASS must be set to the grafana admin password" >&2
+        exit 1
+    fi
+    # grafana reads GF_<SECTION>_<KEY> over grafana.ini, so the password never lands on disk
+    export GF_SECURITY_ADMIN_PASSWORD="$GRAFANA_PASS"
+    unset GRAFANA_PASS
+    export GF_SERVER_HTTP_ADDR="''${GRAFANA_ADDR:-127.0.0.1}"
     PROMETHEUS_URL=''${PROMETHEUS_URL:-http://localhost:${toString prom-port}}
-    echo "Starting 0.0.0.0:${
+    echo "Starting $GF_SERVER_HTTP_ADDR:${
       toString grafana-port
     }: grafana for $PROMETHEUS_URL prometheus"
 
@@ -349,7 +356,7 @@ in rec {
     cd ${grafana-home}
     cat ${grafanaDashboards} > conf/provisioning/dashboards/dashboard.yaml
     cat ${grafanaPromDS} | sed -e "s|PROMETHEUS_URL|$PROMETHEUS_URL|" > conf/provisioning/datasources/prometheus.yaml
-    cat ${grafanaConf} | sed -e "s/admin_password = monocle/admin_password = $ADMIN_PASSWORD/" > grafana.ini
+    cat ${grafanaConf} > grafana.ini
     exec $GRAFANA_BASE/bin/grafana-server -config ./grafana.ini
   '';
 

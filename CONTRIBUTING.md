@@ -274,7 +274,8 @@ Test the containers:
 
 ```ShellSession
 podman run --network host -v prom-data:/var/lib/prometheus:Z -e API_TARGET=localhost:8080 --rm quay.io/change-metrics/monocle-prometheus:latest
-podman run -it --rm --network host quay.io/change-metrics/monocle-grafana:latest
+export GRAFANA_PASS=$(head -c 18 /dev/urandom | base64)
+podman run -it --rm --network host -e GRAFANA_PASS quay.io/change-metrics/monocle-grafana:latest
 ```
 
 ## Example query

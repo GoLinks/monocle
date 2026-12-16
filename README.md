@@ -692,9 +692,15 @@ podman create --network host -v /srv/prometheus:/var/lib/prometheus:Z -e API_TAR
 
 2. Create the grafana service (on the prometheus host)
 
+The container refuses to start without a `GRAFANA_PASS` admin password. Grafana listens on
+127.0.0.1 only; set `GRAFANA_ADDR` (for example `-e GRAFANA_ADDR=0.0.0.0`) to expose it on
+other interfaces.
+
 ```ShellSession
 mkdir -p /srv/grafana
-podman create --network host -v /srv/grafana:/var/lib/grafana:Z -e GRAFANA_PASS=secret --name monocle-grafana quay.io/change-metrics/monocle-grafana:latest
+read -rs -p "Grafana admin password: " GRAFANA_PASS && export GRAFANA_PASS
+podman create --network host -v /srv/grafana:/var/lib/grafana:Z -e GRAFANA_PASS --name monocle-grafana quay.io/change-metrics/monocle-grafana:latest
+unset GRAFANA_PASS
 ```
 
 3. Starts the services with systemd
@@ -706,7 +712,7 @@ systemctl --user daemon-reload
 for service in prometheus grafana; do systemctl --user start monocle-$service; done
 ```
 
-4. Check metrics with grafana dashboard at http://localhost:19030/ (login with 'admin:secret')
+4. Check metrics with grafana dashboard at http://localhost:19030/ (login as `admin` with the password you chose)
 
 [monocle-protobuf]: ./schemas/monocle
 [monocle-openapi]: ./doc/openapi.yaml
