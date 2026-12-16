@@ -6,7 +6,7 @@ import Database.Bloodhound qualified as BH
 import Lucid
 import Lucid.Base
 import Monocle.Api.Jwt (AuthenticatedUser)
-import Monocle.Api.Server (searchAuthor)
+import Monocle.Api.Server (checkAuth, searchAuthor)
 import Monocle.Backend.Documents (EDocType (ECachedAuthor))
 import Monocle.Backend.Queries (documentType)
 import Monocle.Config qualified as Config
@@ -25,7 +25,7 @@ hxVals = makeAttribute "hx-vals"
 
 searchAuthorsHandler :: ApiEffects es => AuthResult AuthenticatedUser -> Maybe Config.IndexName -> Maybe Text -> Eff es (Html ())
 searchAuthorsHandler _ Nothing _ = pure $ pure ()
-searchAuthorsHandler auth (Just index) queryM = do
+searchAuthorsHandler auth (Just index) queryM = checkAuth auth . const $ do
   case queryM of
     Just authorName -> do
       logInfo "Search request for author" ["author" .= authorName, "index" .= index]
