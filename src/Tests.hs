@@ -5,10 +5,13 @@ import Data.Vector qualified as V
 import Lentille.Bugzilla.Spec
 import Lentille.JiraSpec (jiraClientTests)
 import Macroscope.Test (monocleMacroscopeTests)
-import Monocle.Api.Test (mkAppEnv, withTestApi)
+import Control.Exception qualified as Ex
+import Monocle.Api.Test (mkAppEnv, mkAppEnvEnforcingAuth, mkAppEnvFromConfig, runAppEnv, withTestApi, withTestApiKeepIndex)
+import Monocle.Backend.Index qualified as I
+import Monocle.Backend.Queries qualified as BQ
 import Monocle.Backend.Test
 import Monocle.Client (MonocleClient (tokenM))
-import Monocle.Client.Api (authGetMagicJwt, authWhoAmi, configGetGroupMembers, configGetGroups, crawlerCommitInfo)
+import Monocle.Client.Api (authGetMagicJwt, authWhoAmi, configGetGroupMembers, configGetGroups, configGetWorkspaces, crawlerCommitInfo, loginLoginValidation, searchAuthor)
 import Monocle.Config qualified as Config
 import Monocle.Env
 import Monocle.Prelude
@@ -18,8 +21,16 @@ import Monocle.Protob.Config (
   GetGroupMembersResponse (GetGroupMembersResponse, getGroupMembersResponseMembers),
   GetGroupsRequest (GetGroupsRequest),
   GetGroupsResponse (GetGroupsResponse, getGroupsResponseItems),
+  GetWorkspacesRequest (GetWorkspacesRequest),
   GroupDefinition (GroupDefinition),
- )
+)
+import Monocle.Protob.Login (
+  LoginValidationRequest (LoginValidationRequest),
+  LoginValidationResponse (LoginValidationResponse),
+  LoginValidationResponseResult (LoginValidationResponseResultValidationResult),
+  LoginValidationResponse_ValidationResult (..),
+)
+import Monocle.Protob.Search (AuthorRequest (AuthorRequest))
 import Monocle.Protob.Crawler
 import Monocle.Protob.Crawler qualified as CrawlerPB
 import Monocle.Search.Lexer qualified as L
@@ -122,6 +133,7 @@ monocleApiTests =
     , testCase "Test get metrics" testGetMetrics
     , testCase "Test get info metric" testGetInfoMetric
     , testCase "Test Auth Magic Token endpoint" testAuthMagicTokenEndpoint
+    , testCase "Anonymous username validation hides authors when login is required" testAnonymousAuthorEnumeration
     ]
  where
   testAuthMagicTokenEndpoint :: Assertion
@@ -143,6 +155,84 @@ monocleApiTests =
                 au
             _ -> error "Unexpected WhoAmI Response"
         _ -> error "Unexpected GetMagicJWT reponse"
+
+  -- | An outsider, with no session, must not learn which author names exist once
+  -- enforce_auth is on. The same names stay distinguishable when login is not required,
+  -- which is the documented unauthenticated login behavior.
+  testAnonymousAuthorEnumeration :: Assertion
+  testAnonymousAuthorEnumeration = do
+    let emptyWs = Config.mkTenant emptyName
+        privateWs = Config.mkTenant privateName
+        config' = Config.Config Nothing Nothing Nothing [emptyWs, privateWs]
+        plantedName = "hidden-contributor"
+        absentName = "absent-person"
+        hiddenChange =
+          fakeChange
+            { echangeId = "enum-hidden-1"
+            , echangeChangeId = "enum-hidden-1"
+            , echangeAuthor = mkAuthorWithNoGroup (from plantedName) (from plantedName)
+            }
+    openEnv <- mkAppEnvFromConfig config' Nothing
+    closedEnv <- mkAppEnvEnforcingAuth config'
+    bracket_ (seed openEnv hiddenChange) (wipe openEnv) $ do
+      withTestApiKeepIndex (pure openEnv) $ \client -> do
+        planted <- probe client Nothing plantedName
+        absent <- probe client Nothing absentName
+        assertEqual "without enforce_auth a stored author is reported" RevealedKnown planted
+        assertEqual "without enforce_auth an absent author is not reported" RevealedUnknown absent
+      withTestApiKeepIndex (pure closedEnv) $ \client -> do
+        noSessionPlanted <- probe client Nothing plantedName
+        noSessionAbsent <- probe client Nothing absentName
+        bogusPlanted <- probe client (Just "not-a-session") plantedName
+        bogusAbsent <- probe client (Just "not-a-session") absentName
+        assertEqual
+          "anonymous validation must not distinguish a stored author from an absent one"
+          noSessionPlanted
+          noSessionAbsent
+        assertEqual
+          "a bearer token that is not a session must not distinguish authors either"
+          bogusPlanted
+          bogusAbsent
+        assertBool
+          "anonymous validation must not report the stored author"
+          (noSessionPlanted /= RevealedKnown)
+        assertBool
+          "an invalid bearer token must not report the stored author"
+          (bogusPlanted /= RevealedKnown)
+        searchRejected <- tryCall $ searchAuthor (client {tokenM = Nothing}) (AuthorRequest (from privateName) (from plantedName))
+        workspacesRejected <- tryCall $ configGetWorkspaces (client {tokenM = Nothing}) (GetWorkspacesRequest "")
+        assertBool "anonymous author search is rejected when login is required" (isLeft searchRejected)
+        assertBool "anonymous workspace listing is rejected when login is required" (isLeft workspacesRejected)
+   where
+    data Disclosure = RevealedKnown | RevealedUnknown | NotDisclosed
+      deriving (Eq, Show)
+    emptyName = hardcodedIndexName "enum-empty"
+    privateName = hardcodedIndexName "enum-private"
+    seed appEnv change = runAppEnv appEnv $ do
+      traverse_ (\index -> dieOnEsError $ runEmptyQueryM index I.removeIndex) [emptyWs, privateWs]
+      traverse_ (\index -> dieOnEsError $ runEmptyQueryM index I.ensureIndex) [emptyWs, privateWs]
+      dieOnEsError $ runEmptyQueryM privateWs $ I.indexChanges [change]
+      stored <- dieOnEsError $ runEmptyQueryM privateWs $ withFilter [BQ.toUserTerm plantedName] BQ.countDocs
+      elsewhere <- dieOnEsError $ runEmptyQueryM emptyWs $ withFilter [BQ.toUserTerm plantedName] BQ.countDocs
+      liftIO $ assertBool "the stored author matches the validator query" (stored > 0)
+      liftIO $ assertBool "the other workspace does not contain that author" (elsewhere == 0)
+     where
+      emptyWs = Config.mkTenant emptyName
+      privateWs = Config.mkTenant privateName
+      plantedName = "hidden-contributor"
+    wipe appEnv = runAppEnv appEnv $ do
+      traverse_ (\index -> runEmptyQueryM index I.removeIndex) [emptyWs, privateWs]
+     where
+      emptyWs = Config.mkTenant emptyName
+      privateWs = Config.mkTenant privateName
+    probe client tokenM name = do
+      outcome <- tryCall $ loginLoginValidation client {tokenM} (LoginValidationRequest (from name))
+      pure $ disclosure outcome
+    tryCall :: IO a -> IO (Either Ex.SomeException a)
+    tryCall = Ex.try
+    disclosure (Right (LoginValidationResponse (Just (LoginValidationResponseResultValidationResult (Enumerated (Right LoginValidationResponse_ValidationResultKnownIdent)))))) = RevealedKnown
+    disclosure (Right (LoginValidationResponse (Just (LoginValidationResponseResultValidationResult (Enumerated (Right LoginValidationResponse_ValidationResultUnknownIdent)))))) = RevealedUnknown
+    disclosure _ = NotDisclosed
 
   testGetGroups :: Assertion
   testGetGroups = do
