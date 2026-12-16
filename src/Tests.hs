@@ -1,16 +1,26 @@
 -- | The integrations tests entry point.
 module Tests (main) where
 
+import Control.Exception (bracket)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as LBS
+import Data.Text qualified as T
 import Data.Vector qualified as V
+import Database.Bloodhound qualified as BH
+import Effectful.Servant qualified
 import Lentille.Bugzilla.Spec
 import Lentille.JiraSpec (jiraClientTests)
 import Macroscope.Test (monocleMacroscopeTests)
-import Monocle.Api.Test (mkAppEnv, withTestApi)
+import Monocle.Api.Jwt (OIDCEnv (..))
+import Monocle.Api.Test (mkAppEnv, runAppEnv, withTestApi)
+import Monocle.Backend.Documents (CachedAuthor (..), EDocType (ECachedAuthor))
+import Monocle.Backend.Index qualified as I
 import Monocle.Backend.Test
 import Monocle.Client (MonocleClient (tokenM))
 import Monocle.Client.Api (authGetMagicJwt, authWhoAmi, configGetGroupMembers, configGetGroups, crawlerCommitInfo)
 import Monocle.Config qualified as Config
 import Monocle.Env
+import Monocle.Main (RootAPI, rootServer)
 import Monocle.Prelude
 import Monocle.Protob.Auth
 import Monocle.Protob.Config (
@@ -26,10 +36,17 @@ import Monocle.Search.Lexer qualified as L
 import Monocle.Search.Parser qualified as P
 import Monocle.Search.Query qualified as Q
 import Monocle.Search.Syntax qualified as S
+import Network.HTTP.Client (Request (method), httpLbs, parseRequest_, responseBody, responseStatus)
+import Network.HTTP.Client qualified as HTTP
+import Network.HTTP.Mock (withMockedManager)
+import Network.HTTP.Types.Status qualified as HTTP
+import Network.Wai (Request (pathInfo, rawPathInfo))
 import Proto3.Suite (Enumerated (Enumerated, enumerated))
-import Servant.Auth.Server (defaultJWTSettings, generateKey)
+import Servant (Context (..))
+import Servant.Auth.Server (defaultCookieSettings, defaultJWTSettings, generateKey)
 import Test.Tasty
 import Test.Tasty.HUnit
+import Web.OIDC.Client qualified as O
 
 import Monocle.Effects
 
@@ -113,6 +130,159 @@ pattern NoEntity <-
           )
     }
 
+-- | When enforce_auth is on, an anonymous caller of author search must not learn
+-- how many cached authors a workspace holds, or which workspace names have any.
+-- The two populated workspaces intentionally store different counts so a response
+-- that still performs the count cannot look the same for both.
+alphaAuthorCount :: Int
+alphaAuthorCount = 17
+
+betaAuthorCount :: Int
+betaAuthorCount = 29
+
+alphaWorkspaceName :: Text
+alphaWorkspaceName = "alpha-authors"
+
+betaWorkspaceName :: Text
+betaWorkspaceName = "beta-authors"
+
+missingWorkspaceName :: Text
+missingWorkspaceName = "gamma-missing"
+
+testAuthorSearchCountHiddenWhenLoginRequired :: Assertion
+testAuthorSearchCountHiddenWhenLoginRequired = do
+  appEnv <- mkEnforceAuthAppEnv [Config.mkTenant alphaName, Config.mkTenant betaName]
+  withAuthorSearchApi appEnv $ \manager -> do
+    searchResp <- fetchAuthorSearch manager alphaWorkspaceName (Just "cached-author-1")
+    assertBool "anonymous author-search disclosed a stored author id"
+      $ not (bodyContains "cached-author-1" (snd searchResp))
+    alphaResp <- fetchAuthorSearch manager alphaWorkspaceName Nothing
+    betaResp <- fetchAuthorSearch manager betaWorkspaceName Nothing
+    missingResp <- fetchAuthorSearch manager missingWorkspaceName Nothing
+    let responses = [alphaResp, betaResp, missingResp]
+    case fst <$> responses of
+      status : rest ->
+        assertBool
+          "anonymous author-search status depended on the workspace, disclosing which names store authors"
+          (all (status ==) rest)
+      [] -> error "author-search returned no responses"
+    for_ responses $ \(_, body) ->
+      for_ [alphaAuthorCount, betaAuthorCount] $ \count ->
+        assertBool
+          ("anonymous author-search disclosed cached author count " <> show count)
+          (not (bodyDisclosesCount count body))
+ where
+  alphaName = hardcodedIndexName alphaWorkspaceName
+  betaName = hardcodedIndexName betaWorkspaceName
+
+  bodyContains :: Text -> LByteString -> Bool
+  bodyContains needle body = encodeUtf8 needle `BS.isInfixOf` LBS.toStrict body
+
+  bodyDisclosesCount :: Int -> LByteString -> Bool
+  bodyDisclosesCount n = bodyContains (show n)
+
+  fetchAuthorSearch :: HTTP.Manager -> Text -> Maybe Text -> IO (Int, LByteString)
+  fetchAuthorSearch manager indexName searchM = do
+    let searchQuery = case searchM of
+          Nothing -> ""
+          Just search -> "&search=" <> search
+        url = T.unpack $ "http://localhost/api/2/htmx/authors_search?index=" <> indexName <> searchQuery
+        request = (parseRequest_ url) {method = "GET"}
+    response <- httpLbs request manager
+    pure (HTTP.statusCode (responseStatus response), responseBody response)
+
+mkEnforceAuthAppEnv :: [Config.Index] -> IO AppEnv
+mkEnforceAuthAppEnv workspaces = do
+  bhEnv <- mkEnv'
+  wsRef <- newMVar $ Config.Ready <$ Config.mkWorkspaceStatus config'
+  jwk <- generateKey
+  manager <- newOpenSSLManager
+  sessionStoreStorage <- newMVar (mempty :: Map O.State O.Nonce)
+  let provider = O.Provider providerConfiguration []
+      oidc = O.setCredentials "test-client" "placeholder-client-secret" "http://localhost/api/2/auth/cb" (O.newOIDC provider)
+      oidcEnv =
+        OIDCEnv
+          { oidc
+          , manager
+          , provider
+          , redirectUri = "http://localhost/api/2/auth/cb"
+          , sessionStoreStorage
+          , providerConfig
+          }
+      aOIDC = OIDC (Just oidcEnv) (defaultJWTSettings jwk)
+      config = pure (Config.ConfigStatus False config' wsRef)
+  pure AppEnv {..}
+ where
+  config' = Config.Config Nothing Nothing Nothing workspaces
+  providerConfig =
+    Config.OIDCProviderConfig
+      { opIssuerURL = "https://issuer.example/unused"
+      , opClientID = "test-client"
+      , opClientSecret = "placeholder-client-secret"
+      , opAppPublicURL = "http://localhost/"
+      , opUserClaim = Nothing
+      , opEnforceAuth = True
+      , opName = "test-provider"
+      }
+  providerConfiguration =
+    O.Configuration
+      { O.issuer = "https://issuer.example/unused"
+      , O.authorizationEndpoint = "https://issuer.example/unused/auth"
+      , O.tokenEndpoint = "https://issuer.example/unused/token"
+      , O.userinfoEndpoint = Nothing
+      , O.revocationEndpoint = Nothing
+      , O.jwksUri = "https://issuer.example/unused/jwks"
+      , O.responseTypesSupported = ["code"]
+      , O.subjectTypesSupported = ["public"]
+      , O.idTokenSigningAlgValuesSupported = []
+      , O.scopesSupported = Nothing
+      , O.tokenEndpointAuthMethodsSupported = Nothing
+      , O.claimsSupported = Nothing
+      }
+
+withAuthorSearchApi :: AppEnv -> (HTTP.Manager -> IO ()) -> IO ()
+withAuthorSearchApi appEnv testCb = bracket (pure appEnv) cleanIndex runTest
+ where
+  runTest env = runAppEnv env $ do
+    conf <- Config.csConfig <$> liftIO env.config
+    let indexes = Config.getWorkspaces conf
+        cookieCfg = defaultCookieSettings
+        jwtCfg = env.aOIDC.localJWTSettings
+        cfg = jwtCfg :. cookieCfg :. EmptyContext
+    traverse_ (\index -> dieOnEsError $ runEmptyQueryM index I.ensureIndex) indexes
+    dieOnEsError $ do
+      seedCachedAuthors alphaWorkspaceName alphaAuthorCount
+      seedCachedAuthors betaWorkspaceName betaAuthorCount
+    unsafeEff $ \es ->
+      let app = Effectful.Servant.hoistEff @RootAPI es cfg (rootServer cookieCfg)
+       in withMockedManager (dropApiPrefix app) testCb
+
+  seedCachedAuthors workspaceName count = do
+    let bhIndex = tenantIndexName (hardcodedIndexName workspaceName)
+    for_ [1 .. count] $ \n -> do
+      let muid = "cached-author-" <> show (n :: Int)
+      indexed <- esIndexDocument bhIndex BH.defaultIndexDocumentSettings (cachedAuthor muid) (BH.DocId muid)
+      case indexed of
+        Left err -> error $ "failed to store cached author: " <> show err
+        Right _ -> pure ()
+    refreshed <- esRefreshIndex bhIndex
+    case refreshed of
+      Left err -> error $ "failed to refresh author index: " <> show err
+      Right _ -> pure ()
+
+  cachedAuthor muid = CachedAuthor {caType = ECachedAuthor, caCachedAuthorMuid = from muid}
+
+  dropApiPrefix app' req =
+    app'
+      req
+        { rawPathInfo = BS.drop (BS.length "/api/2/") (rawPathInfo req)
+        , pathInfo = drop 2 (pathInfo req)
+        }
+
+  cleanIndex env = runAppEnv env $ do
+    conf <- Config.csConfig <$> getReloadConfig
+    traverse_ (\index -> runEmptyQueryM index I.removeIndex) (Config.getWorkspaces conf)
+
 monocleApiTests :: TestTree
 monocleApiTests =
   testGroup
@@ -122,6 +292,7 @@ monocleApiTests =
     , testCase "Test get metrics" testGetMetrics
     , testCase "Test get info metric" testGetInfoMetric
     , testCase "Test Auth Magic Token endpoint" testAuthMagicTokenEndpoint
+    , testCase "Author search does not disclose cached author counts without login" testAuthorSearchCountHiddenWhenLoginRequired
     ]
  where
   testAuthMagicTokenEndpoint :: Assertion
