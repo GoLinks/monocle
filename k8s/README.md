@@ -26,6 +26,11 @@ Then apply manifests:
 kubectl apply -f k8s/
 ```
 
+Elasticsearch runs without authentication. The `elastic` NetworkPolicy only lets
+the `api` pods reach it on port 9200, so the cluster network plugin must enforce
+NetworkPolicy (for example Calico or Cilium); otherwise any pod can read and modify
+the indexed data.
+
 You can then access the Monocle Web UI by setting a port forward
 
 ```

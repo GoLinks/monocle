@@ -1,0 +1,24 @@
+---
+# Elasticsearch runs without authentication, so only the Monocle API may reach it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: elastic
+    app.kubernetes.io/component: elastic
+    app.kubernetes.io/part-of: monocle
+  name: elastic
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: elastic
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+      ports:
+        - protocol: TCP
+          port: 9200
