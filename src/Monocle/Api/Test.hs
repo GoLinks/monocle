@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedRecordDot #-}
 
-module Monocle.Api.Test (mkAppEnv, withTestApi, runAppEnv) where
+module Monocle.Api.Test (mkAppEnv, withTestApi, withTestApplication, runAppEnv) where
 
 import Control.Exception (bracket)
 import Data.ByteString qualified as B
@@ -55,7 +55,12 @@ runAppEnv appEnv =
 
 -- | Run the api effects and provide a http client to the callback for api testing.
 withTestApi :: IO AppEnv -> (MonocleClient -> IO ()) -> Assertion
-withTestApi appEnv' testCb = bracket appEnv' cleanIndex runTest
+withTestApi appEnv' testCb = withTestApplication appEnv' (\_app client -> testCb client)
+
+-- | Same application as 'withTestApi', plus the WAI 'Application' before the test path rewrite.
+-- The application is the production 'rootServer' route tree.
+withTestApplication :: IO AppEnv -> (Application -> MonocleClient -> IO ()) -> Assertion
+withTestApplication appEnv' testCb = bracket appEnv' cleanIndex runTest
  where
   -- Using a mockedManager, run the Api behind a MonocleClient for the tests
   runTest :: AppEnv -> Assertion
@@ -75,7 +80,7 @@ withTestApi appEnv' testCb = bracket appEnv' cleanIndex runTest
         let app = Effectful.Servant.hoistEff @RootAPI es cfg (rootServer cookieCfg)
             withManager manager = do
               withClient "http://localhost" (Just manager) $ \client -> do
-                testCb client
+                testCb app client
          in withMockedManager (dropVersionPath app) withManager
 
   -- TODO: check if dropVersionPath is still necessary
