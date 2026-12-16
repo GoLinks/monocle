@@ -1,11 +1,20 @@
 -- | The integrations tests entry point.
 module Tests (main) where
 
+import Control.Concurrent (forkIO)
+import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as AesonKey
+import Data.Aeson.KeyMap qualified as AesonKeyMap
+import Data.ByteString qualified as BS
+import Data.ByteString.Builder qualified as Builder
+import Data.ByteString.Lazy qualified as LBS
+import Data.Text qualified as T
 import Data.Vector qualified as V
 import Lentille.Bugzilla.Spec
 import Lentille.JiraSpec (jiraClientTests)
 import Macroscope.Test (monocleMacroscopeTests)
-import Monocle.Api.Test (mkAppEnv, withTestApi)
+import Monocle.Api.Jwt (OIDCEnv, initOIDCEnv)
+import Monocle.Api.Test (mkAppEnv, withTestApi, withTestApplication)
 import Monocle.Backend.Test
 import Monocle.Client (MonocleClient (tokenM))
 import Monocle.Client.Api (authGetMagicJwt, authWhoAmi, configGetGroupMembers, configGetGroups, crawlerCommitInfo)
@@ -32,6 +41,41 @@ import Test.Tasty
 import Test.Tasty.HUnit
 
 import Monocle.Effects
+import Network.HTTP.Types (
+  RequestHeaders,
+  hAccept,
+  hAuthorization,
+  hContentType,
+  status200,
+  statusCode,
+ )
+import Network.Socket (
+  Family (AF_INET),
+  SockAddr (SockAddrInet),
+  SocketType (Stream),
+  bind,
+  defaultProtocol,
+  listen,
+  setSocketOption,
+  socket,
+ )
+import Network.Socket qualified as Socket
+import Network.Wai (
+  Application,
+  RequestBodyLength (KnownLength),
+  defaultRequest,
+  pathInfo,
+  rawPathInfo,
+  requestBodyLength,
+  requestHeaders,
+  requestMethod,
+  responseLBS,
+  responseToStream,
+  setRequestBodyChunks,
+ )
+import Network.Wai.Handler.Warp (defaultSettings, runSettingsSocket, setHost)
+import Network.Wai.Internal (ResponseReceived (ResponseReceived))
+import Proto3.Suite.JSONPB qualified as JSONPB
 
 main :: IO ()
 main = withOpenSSL do
@@ -49,6 +93,7 @@ main = withOpenSSL do
           [ monocleBackendQueriesTests
           , monocleMacroscopeTests
           , monocleApiTests
+          , crawlStatusAuthTests
           ]
 
   defaultMain
@@ -660,3 +705,285 @@ monocleConfig =
       "Ensure found no ident"
       Nothing
       $ Config.getIdentByAlias tenant "github.com/ghost"
+
+-- | Names configured on crawlers. Search and get_projects do not publish them:
+-- projects is empty, and no change documents are indexed.
+configuredCrawlerTargets :: [Text]
+configuredCrawlerTargets =
+  [ "hidden-org"
+  , "private-repo-alpha"
+  , "private-repo-beta"
+  , "hidden-user-login"
+  , "other-org"
+  , "other-private-repo"
+  ]
+
+-- Placeholders stand in for the workspace crawler API keys. They are not real credentials.
+placeholderKeyHidden :: Text
+placeholderKeyHidden = "placeholder-crawler-key-hidden"
+
+placeholderKeyOther :: Text
+placeholderKeyOther = "placeholder-crawler-key-other"
+
+crawlStatusAuthTests :: TestTree
+crawlStatusAuthTests =
+  testGroup
+    "Crawl status authentication"
+    [ testCase "anonymous crawl status hides configured crawler targets"
+        $ assertCrawlStatusHidesTargets Nothing
+    , testCase "crawl status stays hidden when login is enforced" $ do
+        oidcEnv <- startEnforceAuthOIDC
+        assertCrawlStatusHidesTargets (Just oidcEnv)
+    ]
+
+assertCrawlStatusHidesTargets :: Maybe OIDCEnv -> Assertion
+assertCrawlStatusHidesTargets oidcEnvM = do
+  appEnv <- mkCrawlAppEnv oidcEnvM [hiddenWorkspace, otherWorkspace]
+  withTestApplication (pure appEnv) $ \app _client -> do
+    when (isJust oidcEnvM) $ do
+      (code, body) <- postApp app "/api/2/get_workspaces" "{\"void\":\"\"}" []
+      assertNoConfiguredNames "get_workspaces without a login" body
+      -- Login enforcement for the rest of the API must not be a successful listing.
+      assertBool "get_workspaces without a login returned the workspace list"
+        $ code
+        /= 200
+        || not (T.isInfixOf "ws-hidden" (lbsText body))
+    for_ commitInfoPaths $ \path ->
+      for_ entityProbes $ \(entityType, crawlerName) -> do
+        let unknown =
+              Probe
+                path
+                "missing-workspace"
+                crawlerName
+                entityType
+                0
+                Nothing
+            unknownCrawler =
+              Probe
+                path
+                "ws-hidden"
+                "not-a-crawler"
+                entityType
+                0
+                Nothing
+            realOffsets =
+              [ Probe path "ws-hidden" crawlerName entityType offset Nothing
+              | offset <- [0, 1]
+              ]
+            wrongWorkspaceKey =
+              Probe
+                path
+                "ws-hidden"
+                crawlerName
+                entityType
+                0
+                (Just placeholderKeyOther)
+        observed <- traverse (runProbe app) (unknown : unknownCrawler : wrongWorkspaceKey : realOffsets)
+        traverse_ (assertProbeSilent path) observed
+        let fingerprints = fmap probeFingerprint observed
+            label =
+              "crawl status responses must not distinguish unknown workspace, unknown crawler, bad key, and a real pair on "
+                <> show path
+                <> " "
+                <> show entityType
+        case fingerprints of
+          (expected : rest) -> traverse_ (assertEqual label expected) rest
+          [] -> assertFailure label
+ where
+  commitInfoPaths = ["/api/2/crawler/get_commit_info" :: ByteString, "/crawler/get_commit_info"]
+  entityProbes =
+    [ (CrawlerPB.EntityTypeENTITY_TYPE_PROJECT, "gh-projects" :: Text)
+    , (CrawlerPB.EntityTypeENTITY_TYPE_ORGANIZATION, "gh-projects")
+    , (CrawlerPB.EntityTypeENTITY_TYPE_TASK_DATA, "gh-projects")
+    , (CrawlerPB.EntityTypeENTITY_TYPE_USER, "gh-users")
+    ]
+  assertProbeSilent path probe = do
+    assertNoConfiguredNames (show path <> " " <> show probe.probeEntity <> " offset " <> show probe.probeOffset) probe.probeBody
+    -- A credential for the other workspace must not reveal this workspace.
+    when (isJust probe.probeKey)
+      $ assertNoConfiguredNames "credential for another workspace" probe.probeBody
+
+data ProbeResult = ProbeResult
+  { probeEntity :: CrawlerPB.EntityType
+  , probeOffset :: Word32
+  , probeKey :: Maybe Text
+  , probeBody :: LBS.ByteString
+  , probeCode :: Int
+  , probeIndex :: Text
+  , probeCrawler :: Text
+  }
+
+runProbe :: Application -> Probe -> IO ProbeResult
+runProbe app Probe {..} = do
+  let req =
+        let commitInfoRequestIndex = from probeIndex
+            commitInfoRequestCrawler = from probeCrawler
+            commitInfoRequestEntity = toPBEnum probeEntity
+            commitInfoRequestOffset = probeOffset
+         in CommitInfoRequest {..}
+      body = addJsonField "apikey" probeKey $ JSONPB.encode JSONPB.jsonPBOptions req
+      headers = foldMap (\key -> [(hAuthorization, "Bearer " <> encodeUtf8 key)]) probeKey
+  (probeCode, probeBody) <- postApp app probePath body headers
+  pure ProbeResult {..}
+
+probeFingerprint :: ProbeResult -> (Int, Text)
+probeFingerprint ProbeResult {..} =
+  let echoes =
+        [ probeIndex
+        , probeCrawler
+        , show probeOffset
+        ]
+          <> toList probeKey
+          <> [placeholderKeyHidden, placeholderKeyOther]
+      text = foldl' (\acc echo -> T.replace echo "" acc) (lbsText probeBody) echoes
+   in (probeCode, text)
+
+data Probe = Probe
+  { probePath :: ByteString
+  , probeIndex :: Text
+  , probeCrawler :: Text
+  , probeEntity :: CrawlerPB.EntityType
+  , probeOffset :: Word32
+  , probeKey :: Maybe Text
+  }
+
+assertNoConfiguredNames :: String -> LBS.ByteString -> Assertion
+assertNoConfiguredNames label body =
+  for_ configuredCrawlerTargets $ \name ->
+    assertBool (label <> " disclosed configured crawler target " <> T.unpack name)
+      $ not (T.isInfixOf name (lbsText body))
+
+lbsText :: LBS.ByteString -> Text
+lbsText = decodeUtf8 . LBS.toStrict
+
+addJsonField :: Text -> Maybe Text -> LBS.ByteString -> LBS.ByteString
+addJsonField _ Nothing body = body
+addJsonField field (Just value) body =
+  case Aeson.eitherDecode body of
+    Right (Aeson.Object obj) ->
+      Aeson.encode $ Aeson.Object $ AesonKeyMap.insert (AesonKey.fromText field) (Aeson.String value) obj
+    Right other -> error $ "commit-info JSON was not an object: " <> show other
+    Left err -> error $ "commit-info JSON did not decode: " <> from err
+
+postApp :: Application -> ByteString -> LBS.ByteString -> RequestHeaders -> IO (Int, LBS.ByteString)
+postApp app path payload extraHeaders = do
+  leftover <- newIORef (LBS.toStrict payload)
+  done <- newEmptyMVar
+  let pieces = filter (not . T.null) $ T.splitOn "/" (decodeUtf8 path)
+      req =
+        setRequestBodyChunks (atomicModifyIORef' leftover (\bs -> (mempty, bs)))
+          $ defaultRequest
+            { requestMethod = "POST"
+            , rawPathInfo = path
+            , pathInfo = pieces
+            , requestHeaders =
+                (hContentType, "application/json")
+                  : (hAccept, "*/*")
+                  : extraHeaders
+            , requestBodyLength = KnownLength (fromIntegral (LBS.length payload))
+            }
+  void $ app req $ \resp -> do
+    let (status, _headers, withBody) = responseToStream resp
+    built <- withBody $ \streamingBody -> do
+      builderRef <- newIORef mempty
+      streamingBody (\chunk -> modifyIORef' builderRef (<> chunk)) (pure ())
+      readIORef builderRef
+    putMVar done (statusCode status, Builder.toLazyByteString built)
+    pure ResponseReceived
+  takeMVar done
+
+hiddenWorkspace :: Config.Index
+hiddenWorkspace =
+  (Config.mkTenant $ hardcodedIndexName "ws-hidden")
+    { Config.crawlers_api_key = Just placeholderKeyHidden
+    , Config.crawlers = [projectCrawler, userCrawler]
+    }
+
+otherWorkspace :: Config.Index
+otherWorkspace =
+  (Config.mkTenant $ hardcodedIndexName "ws-other")
+    { Config.crawlers_api_key = Just placeholderKeyOther
+    , Config.crawlers = [otherCrawler]
+    }
+
+projectCrawler :: Config.Crawler
+projectCrawler =
+  let name = "gh-projects"
+      update_since = "2020-01-01"
+      github_url = Nothing
+      github_token = Nothing
+      github_organization = "hidden-org"
+      github_repositories = Just ["private-repo-alpha", "private-repo-beta"]
+      provider = Config.GithubProvider Config.Github {..}
+   in Config.Crawler {..}
+
+userCrawler :: Config.Crawler
+userCrawler =
+  let name = "gh-users"
+      update_since = "2020-01-01"
+      github_url = Nothing
+      github_token = Nothing
+      github_users = ["hidden-user-login"]
+      provider = Config.GithubUserProvider Config.GithubUser {..}
+   in Config.Crawler {..}
+
+otherCrawler :: Config.Crawler
+otherCrawler =
+  let name = "gh-projects"
+      update_since = "2020-01-01"
+      github_url = Nothing
+      github_token = Nothing
+      github_organization = "other-org"
+      github_repositories = Just ["other-private-repo"]
+      provider = Config.GithubProvider Config.Github {..}
+   in Config.Crawler {..}
+
+mkCrawlAppEnv :: Maybe OIDCEnv -> [Config.Index] -> IO AppEnv
+mkCrawlAppEnv oidcEnvM workspaces = do
+  bhEnv <- mkEnv'
+  let config' = Config.Config Nothing Nothing Nothing workspaces
+  wsRef <- newMVar $ fmap (const Config.Ready) (Config.mkWorkspaceStatus config')
+  jwk <- generateKey
+  let aOIDC = OIDC oidcEnvM (defaultJWTSettings jwk)
+      config = pure (Config.ConfigStatus False config' wsRef)
+  pure AppEnv {..}
+
+-- | Local OpenID discovery document so login enforcement can be turned on without a public IdP.
+startEnforceAuthOIDC :: IO OIDCEnv
+startEnforceAuthOIDC = do
+  sock <- socket AF_INET Stream defaultProtocol
+  setSocketOption sock Socket.ReuseAddr 1
+  bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+  listen sock 8
+  port <- Socket.socketPort sock
+  let issuer = "http://127.0.0.1:" <> show (fromIntegral port :: Int) <> "/"
+      discovery =
+        Aeson.encode
+          $ Aeson.object
+            [ "issuer" Aeson..= issuer
+            , "authorization_endpoint" Aeson..= (issuer <> "auth")
+            , "token_endpoint" Aeson..= (issuer <> "token")
+            , "userinfo_endpoint" Aeson..= (issuer <> "userinfo")
+            , "jwks_uri" Aeson..= (issuer <> "jwks")
+            , "response_types_supported" Aeson..= (["code"] :: [Text])
+            , "subject_types_supported" Aeson..= (["public"] :: [Text])
+            , "id_token_signing_alg_values_supported" Aeson..= (["RS256"] :: [Text])
+            ]
+      app req respond =
+        let body
+              | BS.isInfixOf "jwks" (rawPathInfo req) = "{\"keys\":[]}"
+              | otherwise = discovery
+         in respond $ responseLBS status200 [(hContentType, "application/json")] body
+  void $ forkIO $ runSettingsSocket (setHost "127.0.0.1" defaultSettings) sock app
+  initOIDCEnv
+    Config.OIDCProviderConfig
+      { opIssuerURL = issuer
+      , opClientID = "placeholder-client"
+      , opClientSecret = "placeholder-client-secret"
+      , opAppPublicURL = "http://127.0.0.1/"
+      , opUserClaim = Nothing
+      , opEnforceAuth = True
+      , opName = "test-oidc"
+      }
+ where
+  tupleToHostAddress = Socket.tupleToHostAddress
