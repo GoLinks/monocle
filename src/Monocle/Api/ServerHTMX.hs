@@ -3,10 +3,11 @@ module Monocle.Api.ServerHTMX where
 import Data.String.Interpolate (iii)
 import Data.Vector qualified as V
 import Database.Bloodhound qualified as BH
+import Effectful.Error.Static qualified as E
 import Lucid
 import Lucid.Base
 import Monocle.Api.Jwt (AuthenticatedUser)
-import Monocle.Api.Server (searchAuthor)
+import Monocle.Api.Server (appToErr, checkAuth, getWorkspaces, searchAuthor)
 import Monocle.Backend.Documents (EDocType (ECachedAuthor))
 import Monocle.Backend.Queries (documentType)
 import Monocle.Config qualified as Config
@@ -15,6 +16,7 @@ import Monocle.Env (tenantIndexName)
 import Monocle.Prelude
 import Monocle.Protob.Search (AuthorRequest (..))
 import Monocle.Protob.Search qualified as SearchPB
+import Servant (err404)
 import Servant.Auth.Server
 
 hxGet, hxTrigger, hxTarget, hxVals :: Text -> Attribute
@@ -24,8 +26,17 @@ hxTarget = makeAttribute "hx-target"
 hxVals = makeAttribute "hx-vals"
 
 searchAuthorsHandler :: ApiEffects es => AuthResult AuthenticatedUser -> Maybe Config.IndexName -> Maybe Text -> Eff es (Html ())
-searchAuthorsHandler _ Nothing _ = pure $ pure ()
-searchAuthorsHandler auth (Just index) queryM = do
+searchAuthorsHandler auth indexNameM queryM = checkAuth auth . const $ case indexNameM of
+  Nothing -> pure $ pure ()
+  Just indexName -> do
+    tenants <- getWorkspaces
+    case Config.lookupTenant tenants indexName of
+      Nothing -> E.throwError $ appToErr err404 "Unknown workspace"
+      Just workspace -> searchAuthorsInWorkspace auth (Config.getWorkspaceName workspace) queryM
+
+-- | Callers must have passed 'checkAuth' and resolved the workspace with 'Config.lookupTenant'.
+searchAuthorsInWorkspace :: ApiEffects es => AuthResult AuthenticatedUser -> Config.IndexName -> Maybe Text -> Eff es (Html ())
+searchAuthorsInWorkspace auth index queryM = do
   case queryM of
     Just authorName -> do
       logInfo "Search request for author" ["author" .= authorName, "index" .= index]
