@@ -5,18 +5,28 @@ on:
       - "k8s/*"
       - ".github/workflows/k8s.yaml"
 
+permissions:
+  contents: read
+
 jobs:
   check-k8s:
     runs-on: ubuntu-latest
+    env:
+      KUBEVAL_VERSION: v0.16.1
+      KUBEVAL_SHA256: 2d6f9bda1423b93787fa05d9e8dfce2fc1190fefbcd9d0936b9635f3f78ba790
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2
+      # kubeval is installed from a checksum-verified release because
+      # vetyy/kubeval-action runs the mutable docker://vetyy/kubeval:latest image.
+      - name: Install kubeval
+        run: |
+          curl -sSfL -o /tmp/kubeval.tar.gz "https://github.com/instrumenta/kubeval/releases/download/${KUBEVAL_VERSION}/kubeval-linux-amd64.tar.gz"
+          echo "${KUBEVAL_SHA256}  /tmp/kubeval.tar.gz" | sha256sum --check --strict
+          tar -xzf /tmp/kubeval.tar.gz -C /tmp kubeval
       - name: test
-        uses: vetyy/kubeval-action@master
-        with:
-          strict: true
-          files: ./k8s
-          ignore_missing_schemas: false
-          additional_schema_locations: https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/
+        run: |
+          /tmp/kubeval --directories=./k8s --strict --ignore-missing-schemas=false \
+            --additional-schema-locations=https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/
 
   run-k8s-deployment:
     runs-on: ubuntu-latest
@@ -24,9 +34,9 @@ jobs:
       namespace: monocle
     steps:
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2
       - name: Start minikube
-        uses: medyagh/setup-minikube@v0.0.7
+        uses: medyagh/setup-minikube@0ff5b450588f2aee88fd0daba616d04a5582e490 # v0.0.7
         with:
           minikube-version: latest
           kubernetes-version: stable
