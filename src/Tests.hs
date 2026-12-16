@@ -1,12 +1,13 @@
 -- | The integrations tests entry point.
 module Tests (main) where
 
+import Control.Exception qualified as Ex
 import Data.Vector qualified as V
 import Lentille.Bugzilla.Spec
 import Lentille.JiraSpec (jiraClientTests)
 import Macroscope.Test (monocleMacroscopeTests)
-import Control.Exception qualified as Ex
 import Monocle.Api.Test (mkAppEnv, mkAppEnvEnforcingAuth, mkAppEnvFromConfig, runAppEnv, withTestApi, withTestApiKeepIndex)
+import Monocle.Backend.Documents (EChange (echangeAuthor, echangeChangeId, echangeId))
 import Monocle.Backend.Index qualified as I
 import Monocle.Backend.Queries qualified as BQ
 import Monocle.Backend.Test
@@ -23,16 +24,19 @@ import Monocle.Protob.Config (
   GetGroupsResponse (GetGroupsResponse, getGroupsResponseItems),
   GetWorkspacesRequest (GetWorkspacesRequest),
   GroupDefinition (GroupDefinition),
-)
+ )
+import Monocle.Protob.Crawler
+import Monocle.Protob.Crawler qualified as CrawlerPB
 import Monocle.Protob.Login (
   LoginValidationRequest (LoginValidationRequest),
   LoginValidationResponse (LoginValidationResponse),
   LoginValidationResponseResult (LoginValidationResponseResultValidationResult),
-  LoginValidationResponse_ValidationResult (..),
-)
+  LoginValidationResponse_ValidationResult (
+    LoginValidationResponse_ValidationResultKnownIdent,
+    LoginValidationResponse_ValidationResultUnknownIdent
+  ),
+ )
 import Monocle.Protob.Search (AuthorRequest (AuthorRequest))
-import Monocle.Protob.Crawler
-import Monocle.Protob.Crawler qualified as CrawlerPB
 import Monocle.Search.Lexer qualified as L
 import Monocle.Search.Parser qualified as P
 import Monocle.Search.Query qualified as Q
@@ -43,6 +47,9 @@ import Test.Tasty
 import Test.Tasty.HUnit
 
 import Monocle.Effects
+
+data Disclosure = RevealedKnown | RevealedUnknown | NotDisclosed
+  deriving (Eq, Show)
 
 main :: IO ()
 main = withOpenSSL do
@@ -156,7 +163,7 @@ monocleApiTests =
             _ -> error "Unexpected WhoAmI Response"
         _ -> error "Unexpected GetMagicJWT reponse"
 
-  -- | An outsider, with no session, must not learn which author names exist once
+  -- An outsider, with no session, must not learn which author names exist once
   -- enforce_auth is on. The same names stay distinguishable when login is not required,
   -- which is the documented unauthenticated login behavior.
   testAnonymousAuthorEnumeration :: Assertion
@@ -164,8 +171,8 @@ monocleApiTests =
     let emptyWs = Config.mkTenant emptyName
         privateWs = Config.mkTenant privateName
         config' = Config.Config Nothing Nothing Nothing [emptyWs, privateWs]
-        plantedName = "hidden-contributor"
-        absentName = "absent-person"
+        plantedName = "hidden-contributor" :: Text
+        absentName = "absent-person" :: Text
         hiddenChange =
           fakeChange
             { echangeId = "enum-hidden-1"
@@ -174,38 +181,37 @@ monocleApiTests =
             }
     openEnv <- mkAppEnvFromConfig config' Nothing
     closedEnv <- mkAppEnvEnforcingAuth config'
-    bracket_ (seed openEnv hiddenChange) (wipe openEnv) $ do
+    Ex.bracket_ (seed openEnv hiddenChange) (wipe openEnv) $ do
       withTestApiKeepIndex (pure openEnv) $ \client -> do
         planted <- probe client Nothing plantedName
         absent <- probe client Nothing absentName
         assertEqual "without enforce_auth a stored author is reported" RevealedKnown planted
         assertEqual "without enforce_auth an absent author is not reported" RevealedUnknown absent
       withTestApiKeepIndex (pure closedEnv) $ \client -> do
+        let anonymous = client {tokenM = Nothing}
+        searchRejected <- tryCall $ searchAuthor anonymous (AuthorRequest (from privateName) (from plantedName))
+        workspacesRejected <- tryCall $ configGetWorkspaces anonymous (GetWorkspacesRequest "")
+        assertBool "anonymous author search is rejected when login is required" (isLeft searchRejected)
+        assertBool "anonymous workspace listing is rejected when login is required" (isLeft workspacesRejected)
         noSessionPlanted <- probe client Nothing plantedName
         noSessionAbsent <- probe client Nothing absentName
         bogusPlanted <- probe client (Just "not-a-session") plantedName
         bogusAbsent <- probe client (Just "not-a-session") absentName
         assertEqual
           "anonymous validation must not distinguish a stored author from an absent one"
-          noSessionPlanted
           noSessionAbsent
+          noSessionPlanted
         assertEqual
           "a bearer token that is not a session must not distinguish authors either"
-          bogusPlanted
           bogusAbsent
+          bogusPlanted
         assertBool
           "anonymous validation must not report the stored author"
           (noSessionPlanted /= RevealedKnown)
         assertBool
           "an invalid bearer token must not report the stored author"
           (bogusPlanted /= RevealedKnown)
-        searchRejected <- tryCall $ searchAuthor (client {tokenM = Nothing}) (AuthorRequest (from privateName) (from plantedName))
-        workspacesRejected <- tryCall $ configGetWorkspaces (client {tokenM = Nothing}) (GetWorkspacesRequest "")
-        assertBool "anonymous author search is rejected when login is required" (isLeft searchRejected)
-        assertBool "anonymous workspace listing is rejected when login is required" (isLeft workspacesRejected)
    where
-    data Disclosure = RevealedKnown | RevealedUnknown | NotDisclosed
-      deriving (Eq, Show)
     emptyName = hardcodedIndexName "enum-empty"
     privateName = hardcodedIndexName "enum-private"
     seed appEnv change = runAppEnv appEnv $ do
@@ -219,7 +225,7 @@ monocleApiTests =
      where
       emptyWs = Config.mkTenant emptyName
       privateWs = Config.mkTenant privateName
-      plantedName = "hidden-contributor"
+      plantedName = "hidden-contributor" :: Text
     wipe appEnv = runAppEnv appEnv $ do
       traverse_ (\index -> runEmptyQueryM index I.removeIndex) [emptyWs, privateWs]
      where
@@ -228,8 +234,9 @@ monocleApiTests =
     probe client tokenM name = do
       outcome <- tryCall $ loginLoginValidation client {tokenM} (LoginValidationRequest (from name))
       pure $ disclosure outcome
+    -- The API client raises a decode error only when the response is forced.
     tryCall :: IO a -> IO (Either Ex.SomeException a)
-    tryCall = Ex.try
+    tryCall action = Ex.try (action >>= Ex.evaluate)
     disclosure (Right (LoginValidationResponse (Just (LoginValidationResponseResultValidationResult (Enumerated (Right LoginValidationResponse_ValidationResultKnownIdent)))))) = RevealedKnown
     disclosure (Right (LoginValidationResponse (Just (LoginValidationResponseResultValidationResult (Enumerated (Right LoginValidationResponse_ValidationResultUnknownIdent)))))) = RevealedUnknown
     disclosure _ = NotDisclosed
