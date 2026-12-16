@@ -152,7 +152,7 @@ loginLoginValidation ::
   AuthResult AuthenticatedUser ->
   LoginPB.LoginValidationRequest ->
   Eff es LoginPB.LoginValidationResponse
-loginLoginValidation _auth request = do
+loginLoginValidation auth request = checkAuth auth . const $ do
   tenants <- getWorkspaces
   let username = request & LoginPB.loginValidationRequestUsername
   validated <- runMaybeT $ traverse (validateOnIndex $ from username) tenants
