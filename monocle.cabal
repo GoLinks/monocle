@@ -287,6 +287,7 @@ library
                      , Monocle.Protob.Auth
 
   other-modules:       Database.Bloodhound.Raw
+                     , Monocle.Api.LoginStateSpec
                      , Lentille.Bugzilla.Mock
                      , Lentille.Bugzilla.Spec
                      , Paths_monocle

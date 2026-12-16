@@ -5,6 +5,7 @@ import Data.Vector qualified as V
 import Lentille.Bugzilla.Spec
 import Lentille.JiraSpec (jiraClientTests)
 import Macroscope.Test (monocleMacroscopeTests)
+import Monocle.Api.LoginStateSpec (monocleLoginStateTests)
 import Monocle.Api.Test (mkAppEnv, withTestApi)
 import Monocle.Backend.Test
 import Monocle.Client (MonocleClient (tokenM))
@@ -55,6 +56,7 @@ main = withOpenSSL do
     ( testGroup "Tests"
         $ [ monocleSearchLanguage
           , monocleConfig
+          , monocleLoginStateTests
           , bzClientTests
           , jiraClientTests
           ]
