@@ -321,6 +321,25 @@ test-suite monocle-test
   build-depends:       monocle
   ghc-options:         -threaded -rtsopts -with-rtsopts=-N
 
+test-suite monocle-trend-bounds
+  import:              common-options
+  type:                exitcode-stdio-1.0
+  hs-source-dirs:      test
+  main-is:             UnboundedTrendSpec.hs
+  build-depends:       base
+                     , aeson
+                     , bytestring
+                     , http-types
+                     , monocle
+                     , servant-auth-server
+                     , tasty
+                     , tasty-hunit
+                     , text
+                     , time
+                     , warp
+                     , wai
+  ghc-options:         -threaded -rtsopts -with-rtsopts=-N -O0
+
 executable monocle-codegen
   main-is:             MonocleCodegen.hs
   hs-source-dirs:      codegen
